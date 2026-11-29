@@ -1,0 +1,8 @@
+# Actions で動作を確認した版に固定する（新しい版が出て、ある日突然動かなくなるのを防ぐ）
+lhafile==0.3.1
+pandas==3.1.1
+numpy==2.4.6
+pyarrow==26.0.1
+lightgbm==4.7.0
+scikit-learn==1.9.1
+scipy==1.17.1

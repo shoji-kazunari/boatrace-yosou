@@ -37,7 +37,7 @@ jobs:
           python-version: "3.11"
           cache: pip
 
-      - run: pip install -r requirements.txt
+      - run: pip install -r requirements.txt -c .github/constraints.txt
 
       - name: 受け持ちと日付
         id: p
@@ -45,8 +45,11 @@ jobs:
           # 締切1分前まで取れるので、4分前から受け持つ（前の回との継ぎ目で取りこぼさない）
           s=$(date -d '-4 min' +%H:%M)
           [ "$(date -d '-4 min' +%Y%m%d)" = "$(date +%Y%m%d)" ] || s=00:00
-          e=$(date -d '+325 min' +%H:%M)
-          [ "$(date -d '+325 min' +%Y%m%d)" = "$(date +%Y%m%d)" ] || e=24:00
+          # 6時間の上限まで余裕を残す（準備・学習・保存の時間）
+          e=$(date -d '+310 min' +%H:%M)
+          [ "$(date -d '+310 min' +%Y%m%d)" = "$(date +%Y%m%d)" ] || e=24:00
+          # 06:00 前は準備しない（番組表・前日の結果がまだ出ていないことがある）。待つだけの回にする
+          if [ "$(date +%H)" -lt 6 ]; then echo "early=1" >> "$GITHUB_OUTPUT"; fi
           echo "part=$(date +%H%M)" >> "$GITHUB_OUTPUT"
           echo "start=$s" >> "$GITHUB_OUTPUT"
           echo "end=$e" >> "$GITHUB_OUTPUT"
@@ -64,6 +67,7 @@ jobs:
 
       - name: 当日の準備を戻す
         id: state
+        if: steps.p.outputs.early != '1'
         uses: actions/cache/restore@v4
         with:
           path: data/live
@@ -71,7 +75,7 @@ jobs:
 
       - name: 公式データを戻す
         id: raw
-        if: steps.state.outputs.cache-hit != 'true'
+        if: steps.p.outputs.early != '1' && steps.state.outputs.cache-hit != 'true'
         uses: actions/cache/restore@v4
         with:
           path: |
@@ -83,7 +87,7 @@ jobs:
       # キャッシュが一度も無いとき（初回・長く止めた後）は、raw-data ブランチの初期コピーから始める。
       # 公式サイトは1ファイル約10秒かかり、3年分を取り直すと1時間を超えるため
       - name: 公式データの初期コピー
-        if: steps.state.outputs.cache-hit != 'true' && steps.raw.outputs.cache-matched-key == ''
+        if: steps.p.outputs.early != '1' && steps.state.outputs.cache-hit != 'true' && steps.raw.outputs.cache-matched-key == ''
         run: |
           git fetch -q --depth 1 origin raw-data
           mkdir -p data/raw
@@ -91,18 +95,18 @@ jobs:
           ls data/raw/K | wc -l
 
       - name: 公式データの不足分を取得
-        if: steps.state.outputs.cache-hit != 'true'
+        if: steps.p.outputs.early != '1' && steps.state.outputs.cache-hit != 'true'
         timeout-minutes: 30
         run: python3 tools/download.py 2023-01-01 ${{ steps.p.outputs.yesterday }}
 
       - name: 当日の準備
         id: prep
-        if: steps.state.outputs.cache-hit != 'true'
+        if: steps.p.outputs.early != '1' && steps.state.outputs.cache-hit != 'true'
         timeout-minutes: 40
         run: python3 tools/live.py prepare ${{ steps.p.outputs.day }}
 
       - name: 公式データを保存
-        if: steps.state.outputs.cache-hit != 'true'
+        if: steps.p.outputs.early != '1' && steps.state.outputs.cache-hit != 'true'
         continue-on-error: true
         uses: actions/cache/save@v4
         with:
@@ -113,7 +117,8 @@ jobs:
 
       - name: 学習（モデルが無いか、7日以上前のとき）
         id: train
-        if: steps.state.outputs.cache-hit != 'true'
+        continue-on-error: true   # 失敗しても前のモデルで記録は続ける
+        if: steps.p.outputs.early != '1' && steps.state.outputs.cache-hit != 'true'
         run: |
           need=$(python3 - <<'PY'
           import json, pathlib, datetime
@@ -145,11 +150,12 @@ jobs:
           key: state-${{ steps.p.outputs.day }}
 
       - name: 答え合わせ（結果の出ている未照合の日）
-        if: steps.state.outputs.cache-hit != 'true'
+        if: steps.p.outputs.early != '1' && steps.state.outputs.cache-hit != 'true'
         continue-on-error: true
         run: python3 tools/live.py settle ${{ steps.p.outputs.day }}
 
       - name: 記録
+        if: steps.p.outputs.early != '1'
         run: python3 tools/live.py run ${{ steps.p.outputs.day }} ${{ steps.p.outputs.start }} ${{ steps.p.outputs.end }} ${{ steps.p.outputs.part }}
 
       - name: 記録をコミット
@@ -172,7 +178,7 @@ jobs:
           now=$(date +%s)
           next=$(date -d "today 06:30" +%s)
           [ "$now" -lt "$next" ] || next=$(date -d "tomorrow 06:30" +%s)
-          limit=$(( ${{ steps.p.outputs.t0 }} + 325 * 60 ))
+          limit=$(( ${{ steps.p.outputs.t0 }} + 315 * 60 ))
           # その日のレースが残っていない（最終の締切を過ぎた・レース一覧が無い）ときだけ待つ。
           # 日中は受け持ちが終わったらすぐ次へ
           left=$(python3 - <<'PY' || echo 0
@@ -180,8 +186,10 @@ jobs:
           now = datetime.datetime.now()
           f = pathlib.Path(f"data/live/races_{now:%Y%m%d}.csv")
           dl = pd.read_csv(f).deadline if f.exists() else []
-          if now.hour < 6 or len(dl) == 0:
+          if now.hour < 6 or now.hour >= 22:
               print(0)
+          elif len(dl) == 0:
+              print(1)   # 日中なのに準備できていない → 長く待たずに（最低20分あけて）やり直す
           else:
               last = max(datetime.datetime.combine(now.date(), datetime.time(*map(int, d.split(":")))) for d in dl)
               print(1 if now < last - datetime.timedelta(minutes=1) else 0)

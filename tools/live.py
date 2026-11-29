@@ -293,7 +293,15 @@ def summary():
           "sanrenpuku": "3連複", "sanrentan": "3連単"}
     for r in t.itertuples(index=False):
         lines.append(f"| {jp.get(r[0], r[0])} | {r[1]:.1f} | {r[2]} | {r[3]} | {r[4]} | {r[5]:.1f}% | {r[6]:.1f}% | {r[7]:.0f}〜{r[8]:.0f}% | {r[9]:.1f}% |")
-    lines += ["", "日別の明細は `<日付>_settled.csv`。自動更新（.github/workflows/live.yml）。"]
+    # 記録が止まっていないかを一目で見るための日別件数（1日はおおむね120〜190レース）
+    lines += ["", "## 日別の記録数", "", "| 日付 | 記録したレース | 答え合わせ |", "|---|---|---|"]
+    days = sorted({f.name[:8] for f in REC.glob("*_cands*.csv")})
+    for d in days:
+        n = pd.concat([pd.read_csv(f) for f in REC.glob(f"{d}_cands*.csv")]).race_id.nunique()
+        st = REC / f"{d}_settled.csv"
+        lines.append(f"| {d} | {n} | {'済' if st.exists() else '未'} |")
+    lines += ["", "記録したレースが急に減った・0の日があれば、仕組みが止まっている可能性がある。",
+              "", "日別の明細は `<日付>_settled.csv`。自動更新（.github/workflows/live.yml）。"]
     (REC / "SUMMARY.md").write_text("\n".join(lines) + "\n")
     print("\n".join(lines))
 
