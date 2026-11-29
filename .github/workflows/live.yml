@@ -96,6 +96,7 @@ jobs:
         run: python3 tools/download.py 2023-01-01 ${{ steps.p.outputs.yesterday }}
 
       - name: 当日の準備
+        id: prep
         if: steps.state.outputs.cache-hit != 'true'
         timeout-minutes: 40
         run: python3 tools/live.py prepare ${{ steps.p.outputs.day }}
@@ -136,7 +137,7 @@ jobs:
           key: model-${{ steps.p.outputs.day }}-${{ github.run_id }}
 
       - name: 当日の準備を保存
-        if: steps.state.outputs.cache-hit != 'true'
+        if: steps.prep.outcome == 'success'
         continue-on-error: true
         uses: actions/cache/save@v4
         with:
@@ -174,14 +175,14 @@ jobs:
           limit=$(( ${{ steps.p.outputs.t0 }} + 325 * 60 ))
           # その日のレースが残っていない（最終の締切を過ぎた・レース一覧が無い）ときだけ待つ。
           # 日中は受け持ちが終わったらすぐ次へ
-          left=$(python3 - <<'PY'
+          left=$(python3 - <<'PY' || echo 0
           import datetime, pathlib, pandas as pd
           now = datetime.datetime.now()
           f = pathlib.Path(f"data/live/races_{now:%Y%m%d}.csv")
-          if now.hour < 6 or not f.exists():
+          dl = pd.read_csv(f).deadline if f.exists() else []
+          if now.hour < 6 or len(dl) == 0:
               print(0)
           else:
-              dl = pd.read_csv(f).deadline
               last = max(datetime.datetime.combine(now.date(), datetime.time(*map(int, d.split(":")))) for d in dl)
               print(1 if now < last - datetime.timedelta(minutes=1) else 0)
           PY
@@ -189,10 +190,13 @@ jobs:
           if [ "$left" = 0 ]; then
             until=$(( next < limit ? next : limit ))
             if [ "$until" -gt "$now" ]; then
-              echo "今日のレースは終了。$(date -d @$until +%H:%M) まで待つ"
+              echo "今日のレースは無いか終了。$(date -d @$until +%H:%M) まで待つ"
               sleep $(( until - now ))
             fi
           fi
+          # 何かの失敗で回がすぐ終わっても、次の起動まで最低20分あける（連続起動の空回りを防ぐ）
+          now=$(date +%s); min=$(( ${{ steps.p.outputs.t0 }} + 20 * 60 ))
+          if [ "$now" -lt "$min" ]; then echo "最低20分あける"; sleep $(( min - now )); fi
 
       - name: 次の回を起動
         if: success() || failure()

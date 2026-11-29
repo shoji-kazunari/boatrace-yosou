@@ -103,6 +103,9 @@ def prepare(day):
                         sqlite3.connect(ROOT / "boatrace.sqlite"), params=(day,))
     races.to_csv(LIVE / f"races_{day}.csv", index=False)
     print("当日のレース", f.race_id.nunique(), "締切あり", len(races))
+    if races.empty or f.empty:
+        # 番組表がまだ公開されていない（早朝に準備した）など。準備済みとして残さず、後の回でやり直させる
+        sys.exit("当日のレースが見つからない（番組表が未公開の可能性）。後の回でやり直す")
 
 
 # ---------- 記録 ----------
