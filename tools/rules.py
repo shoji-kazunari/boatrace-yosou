@@ -62,13 +62,20 @@ def load():
     return pr, od
 
 
+def market_win(pr, od):
+    """市場の1着確率。3連単（売上が最大で、締切5分前でも全組に票が入っている）の 1/オッズ を
+    1着ごとに足して正規化する。単勝は締切5分前だと票が入っていない艇（オッズ0.0）が多く、市場の代わりにならない。
+    （2026-12-15、結果を見た後に気づいて直した。候補30通りは変えていない）"""
+    s = od[od.bet_type == "sanrentan"]
+    inv = (1 / s.odds).groupby([s.race_id, s.combo.str[0].astype(int)]).sum().unstack(fill_value=0)
+    q = inv.reindex(index=pr.race_id, columns=range(1, 7), fill_value=0).fillna(0).to_numpy()
+    return q / np.maximum(q.sum(1, keepdims=True), 1e-12)
+
+
 def win_probs(pr, od, w):
-    """1着の確率 = モデル^a × 市場^b（レース内で正規化）。市場＝単勝の 1/オッズ を正規化したもの。"""
+    """1着の確率 = モデル^a × 市場^b（レース内で正規化）。"""
     p1 = np.stack(pr.p1.to_numpy())
-    tan = od[od.bet_type == "tan"].pivot(index="race_id", columns="combo", values="odds").reindex(
-        index=pr.race_id, columns=[str(i) for i in range(1, 7)]).to_numpy()
-    q = np.where(np.isnan(tan) | (tan <= 0), 1e-4, 1 / np.where(tan > 0, tan, 1))
-    q = q / q.sum(1, keepdims=True)
+    q = market_win(pr, od)
     z = w[0] * np.log(np.clip(p1, 1e-6, 1)) + w[1] * np.log(np.clip(q, 1e-6, 1))
     pm = np.exp(z - z.max(1, keepdims=True))
     return pm / pm.sum(1, keepdims=True), p1
@@ -140,7 +147,7 @@ def main():
     # 0. 市場に勝っているか
     ps = pr[pr.day.isin(sel)]
     w = minimize(lambda w: nll(ps, od, w, winner).mean(), x0=[0.5, 0.5], method="Nelder-Mead").x
-    print(f"■ 0. 締切5分前の市場より正確か（1着の確率）  前半で決めた混ぜ方: モデル^{w[0]:.2f} × 市場^{w[1]:.2f}"
+    print(f"■ 0. 締切5分前の市場（3連単から）より正確か（1着の確率）  前半で決めた混ぜ方: モデル^{w[0]:.2f} × 市場^{w[1]:.2f}"
           f"（これまで使っていたのは ^0.68 × ^0.38）")
     for name, ds in (("前半", sel), ("後半", chk), ("新しい記録", fwd)):
         pc = pr[pr.day.isin(ds)]

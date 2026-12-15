@@ -45,7 +45,8 @@ JST = datetime.timezone(datetime.timedelta(hours=9))
 FEATS = [f for f in M.BASE + M.STYLE + M.FORM + M.EX if f != "wind_dir_c"]
 PAGES = ("beforeinfo", "oddstf", "odds2tf", "odds3t")
 LEAD_MIN = 5          # 締切の何分前に取るか
-BLEND = (0.68, 0.38)  # モデル^a × 市場^b（bet.py dev で確定オッズに当てはめた値。締切前オッズでは要再推定）
+BLEND = (0.60, 0.49)  # モデル^a × 市場^b。市場＝3連単から作った1着確率。締切前ページの前半（11/24〜12/4）で当てはめた値
+                      # （それまでは確定オッズで当てはめた 0.68, 0.38 を単勝の締切前オッズに使っていた）
 LAM3 = 0.45
 
 
@@ -133,7 +134,7 @@ def predict_race(g, before_html, cfg, m1, m2, m3):
     """g: 1レース6行の特徴量。直前情報で展示タイム・風・波を埋めてから予想する。"""
     g = g.sort_values("lane").copy()
     bf = {r[0]: r for r in PO.parse_before(before_html)}
-    g["exhibit"] = [bf.get(l, (None,) * 9)[8] for l in g.lane]
+    g["exhibit"] = pd.to_numeric(pd.Series([bf.get(l, (None,) * 9)[8] for l in g.lane], index=g.index), errors="coerce")
     ws, wv = weather(before_html)
     g["wind_speed"], g["wave"] = ws, wv
     g["exhibit_rel"] = g["exhibit"] - g["exhibit"].mean()
@@ -220,8 +221,14 @@ def full_rows(rid, snap, p1, P2, P3, odds):
 
 
 def candidates(rid, deadline, snap, p1, P2, P3, odds):
-    tan = np.array([odds.get(("tan", str(i)), np.nan) for i in range(1, 7)])
-    q = np.where(np.isnan(tan), 1e-4, 1 / tan)
+    # 市場の1着確率は3連単から作る（単勝は締切5分前だと票の無い艇が多い）
+    q = np.zeros(6)
+    for (bt, c), o in odds.items():
+        if bt == "sanrentan":
+            q[int(c[0]) - 1] += 1 / o
+    if q.sum() == 0:
+        return [{"race_id": rid, "deadline": deadline, "snap": snap,
+                 "bet_type": "none", "combo": "", "p": 0, "odds": 0, "ev": 0, "p_model_win": 0}]
     q = (q / q.sum())[None, :]
     a, b = BLEND
     z = a * np.log(np.clip(p1, 1e-6, 1)) + b * np.log(np.clip(q, 1e-6, 1))
