@@ -7,19 +7,21 @@
   python3 tools/live.py train [YYYYMMDD]           # その日の前日までの全データで学習し data/model/ に保存
   python3 tools/live.py run [YYYYMMDD] [開始 終了]  # 取得時刻（締切5分前）が 開始〜終了(HH:MM) のレースを記録する
   python3 tools/live.py settle [YYYYMMDD]          # 結果が出ている未照合の日をすべて答え合わせし、集計を作り直す
+  python3 tools/live.py replay <ページの置き場> 開始 終了  # 保存した締切前ページから全舟券の確率・オッズを作り直す
 
 毎日の実行は GitHub Actions（.github/workflows/live.yml）。1回6時間までなので、1日を朝・昼・夕の3回に分ける。
 
 記録（リポジトリにコミットする）:
   records/live/<日付>_cands_<区分>.csv … 期待値1以上の全候補（券種・組・確率・締切前オッズ・取得時刻）
   records/live/<日付>_settled.csv      … 候補ごとの払戻（1点100円）
+  records/live/full/<日付>_races_<区分>.parquet / _odds_ … 全レースの確率（p1・P2・P3）と全オッズ（rules.py 用）
   records/live/SUMMARY.md              … 全期間の集計（日単位ブートストラップの95%区間つき）
 取得したページそのものは data/raw/live/<日付>/ に保存（Actions では成果物として90日残す）
 
 モデル: 1着=レース単位の多項ロジット、2着・3着=条件付きモデル。特徴量は BASE+STYLE+FORM+EX から
        風向き（締切前に正確に取れない）を除いたもの。展示タイム・風速・波高は直前情報ページの値を使う。
 """
-import datetime, gzip, itertools, json, pathlib, re, sqlite3, subprocess, sys, time, urllib.request
+import datetime, gzip, itertools, json, pathlib, re, sqlite3, subprocess, sys, threading, time, urllib.request
 from concurrent.futures import ThreadPoolExecutor
 import numpy as np
 import pandas as pd
@@ -56,8 +58,9 @@ def sh(*a):
 
 
 # ---------- 学習 ----------
-def train(day):
-    MODEL.mkdir(parents=True, exist_ok=True)
+def train(day, out=None):
+    out = pathlib.Path(out) if out else MODEL
+    out.mkdir(parents=True, exist_ok=True)
     src = ROOT / FULL if (ROOT / FULL).exists() else ROOT / "features.parquet"
     df = pd.read_parquet(src)
     df["date"] = df["date"].dt.strftime("%Y-%m-%d")
@@ -78,12 +81,12 @@ def train(day):
     t1 = minimize_scalar(lambda x: M.race_nll(va, M.race_softmax(va, sv, x)), bounds=(0.3, 3), method="bounded").x
     m2, f2, t2, _ = M.train_second(tr, va, FEATS, params)
     m3, f3, t3, _ = M.train_third(tr, va, FEATS, params)
-    m1.save_model(str(MODEL / "m1.txt"), num_iteration=m1.best_iteration)
-    m2.save_model(str(MODEL / "m2.txt"), num_iteration=m2.best_iteration)
-    m3.save_model(str(MODEL / "m3.txt"), num_iteration=m3.best_iteration)
+    m1.save_model(str(out / "m1.txt"), num_iteration=m1.best_iteration)
+    m2.save_model(str(out / "m2.txt"), num_iteration=m2.best_iteration)
+    m3.save_model(str(out / "m3.txt"), num_iteration=m3.best_iteration)
     cfg = {"trained_through": last, "t1": float(t1), "t2": t2, "t3": t3, "f2": f2, "f3": f3, "feats": FEATS,
            "cats": {c: list(df[c].cat.categories) for c in cats if hasattr(df[c], "cat")}}
-    (MODEL / "config.json").write_text(json.dumps(cfg, ensure_ascii=False))
+    (out / "config.json").write_text(json.dumps(cfg, ensure_ascii=False))
     print("学習完了", last, "温度", t1, t2, t3)
 
 
@@ -193,8 +196,54 @@ def run(day, start="00:00", end="24:00", part="all"):
             break
         time.sleep(15)
     pool.shutdown(wait=True)
+    save_full(day, part)
     n = len(pd.read_csv(out).race_id.unique()) if out.exists() else 0
     print(f"{day} {part}: 記録 {n}レース / 受け持ち {len(todo)}", flush=True)
+
+
+def score(rid, g, got, cfg, m1, m2, m3):
+    """1レース分。モデルの確率（p1・P2・P3）と、取得したページの全オッズ。"""
+    g, p1, P2, P3 = predict_race(g, got["beforeinfo"], cfg, m1, m2, m3)
+    odds = {}
+    for bt, c, o in PO.parse_tf(got["oddstf"]) + PO.parse_2tf(got["odds2tf"]) + PO.parse_3(got["odds3t"], "sanrentan"):
+        if o and o > 0:
+            odds[(bt, c)] = o
+    return p1, P2, P3, odds
+
+
+def full_rows(rid, snap, p1, P2, P3, odds):
+    """あとで買い方を何通りでも計算し直せるよう、確率とオッズをそのまま残す形。"""
+    pr = {"race_id": rid, "snap": snap, "p1": p1[0].round(6).tolist(), "P2": P2[0].ravel().round(6).tolist(),
+          "P3": np.nan_to_num(P3[0], nan=-1).ravel().round(6).tolist()}
+    od = [{"race_id": rid, "bet_type": bt, "combo": c, "odds": o} for (bt, c), o in odds.items()]
+    return pr, od
+
+
+def candidates(rid, deadline, snap, p1, P2, P3, odds):
+    tan = np.array([odds.get(("tan", str(i)), np.nan) for i in range(1, 7)])
+    q = np.where(np.isnan(tan), 1e-4, 1 / tan)
+    q = (q / q.sum())[None, :]
+    a, b = BLEND
+    z = a * np.log(np.clip(p1, 1e-6, 1)) + b * np.log(np.clip(q, 1e-6, 1))
+    pmix = np.exp(z - z.max())
+    pmix /= pmix.sum()
+    T = S.trifecta(pmix, P2, LAM3, P3)
+    rows = []
+    for bt, (names, P) in S.combos(T, pmix, P2).items():
+        for k, c in enumerate(names):
+            o = odds.get((bt, c))
+            if o and P[0, k] * o >= 1.0:
+                rows.append({"race_id": rid, "deadline": deadline, "snap": snap,
+                             "bet_type": bt, "combo": c, "p": round(float(P[0, k]), 5), "odds": o,
+                             "ev": round(float(P[0, k] * o), 3), "p_model_win": round(float(p1[0, int(c[0]) - 1]), 4)})
+    if not rows:
+        rows = [{"race_id": rid, "deadline": deadline, "snap": snap,
+                 "bet_type": "none", "combo": "", "p": 0, "odds": 0, "ev": 0, "p_model_win": 0}]
+    return rows
+
+
+FULL_BUF = {}
+FULL_LOCK = threading.Lock()
 
 
 def record(day, rid, venue, rno, deadline, feats, cfg, m1, m2, m3, out):
@@ -207,35 +256,80 @@ def record(day, rid, venue, rno, deadline, feats, cfg, m1, m2, m3, out):
         g = feats[feats.race_id == rid]
         if len(g) != 6:
             return
-        g, p1, P2, P3 = predict_race(g, got["beforeinfo"], cfg, m1, m2, m3)
-        odds = {}
-        for bt, c, o in PO.parse_tf(got["oddstf"]) + PO.parse_2tf(got["odds2tf"]) + PO.parse_3(got["odds3t"], "sanrentan"):
-            if o and o > 0:
-                odds[(bt, c)] = o
-        tan = np.array([odds.get(("tan", str(i)), np.nan) for i in range(1, 7)])
-        q = np.where(np.isnan(tan), 1e-4, 1 / tan)
-        q = (q / q.sum())[None, :]
-        a, b = BLEND
-        z = a * np.log(np.clip(p1, 1e-6, 1)) + b * np.log(np.clip(q, 1e-6, 1))
-        pmix = np.exp(z - z.max())
-        pmix /= pmix.sum()
-        T = S.trifecta(pmix, P2, LAM3, P3)
-        rows = []
-        for bt, (names, P) in S.combos(T, pmix, P2).items():
-            for k, c in enumerate(names):
-                o = odds.get((bt, c))
-                if o and P[0, k] * o >= 1.0:
-                    rows.append({"race_id": rid, "deadline": deadline.strftime("%H:%M"), "snap": snap.strftime("%H:%M:%S"),
-                                 "bet_type": bt, "combo": c, "p": round(float(P[0, k]), 5), "odds": o,
-                                 "ev": round(float(P[0, k] * o), 3), "p_model_win": round(float(p1[0, int(c[0]) - 1]), 4)})
-        if not rows:
-            rows = [{"race_id": rid, "deadline": deadline.strftime("%H:%M"), "snap": snap.strftime("%H:%M:%S"),
-                     "bet_type": "none", "combo": "", "p": 0, "odds": 0, "ev": 0, "p_model_win": 0}]
-        pd.DataFrame(rows).to_csv(out, mode="a", header=not out.exists(), index=False)
+        p1, P2, P3, odds = score(rid, g, got, cfg, m1, m2, m3)
+        rows = candidates(rid, deadline.strftime("%H:%M"), snap.strftime("%H:%M:%S"), p1, P2, P3, odds)
+        pr, od = full_rows(rid, snap.strftime("%H:%M:%S"), p1, P2, P3, odds)
+        with FULL_LOCK:
+            pd.DataFrame(rows).to_csv(out, mode="a", header=not out.exists(), index=False)
+            FULL_BUF.setdefault("races", []).append(pr)
+            FULL_BUF.setdefault("odds", []).extend(od)
         n = sum(r["bet_type"] != "none" for r in rows)
         print(f"{snap:%H:%M:%S} {rid} 締切{deadline:%H:%M} 候補{n}件", flush=True)
     except Exception as e:
         print("ERROR", rid, e, flush=True)
+
+
+def save_full(day, part):
+    """その回に記録した全レースの確率・全オッズを records/live/full/ に保存（rules.py が使う）。"""
+    with FULL_LOCK:
+        if not FULL_BUF.get("races"):
+            return
+        (REC / "full").mkdir(parents=True, exist_ok=True)
+        pd.DataFrame(FULL_BUF["races"]).to_parquet(REC / "full" / f"{day}_races_{part}.parquet", index=False)
+        pd.DataFrame(FULL_BUF["odds"]).to_parquet(REC / "full" / f"{day}_odds_{part}.parquet", index=False)
+
+
+# ---------- 過去ページからの計算し直し ----------
+def replay(pages, day_from, day_to):
+    """live-pages ブランチ（締切前に取得したページ）から、各日の全舟券の確率・オッズを作り直す。
+    モデルは「その日より前のデータだけ」で7日ごとに学習し直したもの（data/model_replay/<学習日>/）。
+    特徴量は features_live.parquet（prepare と同じ作り方。各日の行は前日までの履歴だけで作られている）。"""
+    pages = pathlib.Path(pages)
+    feats_all = pd.read_parquet(ROOT / FULL)
+    feats_all["d"] = feats_all["date"].dt.strftime("%Y%m%d")
+    out = ROOT / "replay"
+    out.mkdir(parents=True, exist_ok=True)
+    days = sorted(p.name for p in pages.iterdir() if p.is_dir() and day_from <= p.name <= day_to)
+    first = days[0]
+    for day in days:
+        if (out / f"{day}_odds.parquet").exists():
+            continue
+        k = (datetime.date.fromisoformat(f"{day[:4]}-{day[4:6]}-{day[6:]}") -
+             datetime.date.fromisoformat(f"{first[:4]}-{first[4:6]}-{first[6:]}")).days // 7
+        tday = (datetime.date.fromisoformat(f"{first[:4]}-{first[4:6]}-{first[6:]}") + datetime.timedelta(days=7 * k)).strftime("%Y%m%d")
+        mdir = ROOT / "model_replay" / tday
+        if not (mdir / "config.json").exists():
+            train(tday, mdir)
+        cfg = json.loads((mdir / "config.json").read_text())
+        m1, m2, m3 = (lgb.Booster(model_file=str(mdir / f"m{i}.txt")) for i in (1, 2, 3))
+        feats = feats_all[feats_all.d == day].copy()
+        for c, cats in cfg["cats"].items():
+            feats[c] = pd.Categorical(feats[c], categories=cats)
+        files = {}
+        for f in sorted(pages.joinpath(day).glob("*.html.gz")):
+            vr, page, hms = f.name[:4], f.name.split("_")[1], f.name.split("_")[-1][:6]
+            files.setdefault((vr, page), (hms, f))   # 同じページが複数あれば最初に取ったもの
+        races, odds_rows = [], []
+        for vr in sorted({k[0] for k in files}):
+            if not all((vr, p) in files for p in PAGES):
+                continue
+            rid = f"{day}-{vr[:2]}-{vr[2:]}"
+            g = feats[feats.race_id == rid]
+            if len(g) != 6:
+                continue
+            got = {p: gzip.decompress(files[(vr, p)][1].read_bytes()).decode("utf8", "replace") for p in PAGES}
+            snap = files[(vr, "beforeinfo")][0]
+            try:
+                p1, P2, P3, odds = score(rid, g, got, cfg, m1, m2, m3)
+            except Exception as e:
+                print("ERROR", rid, e)
+                continue
+            pr, od = full_rows(rid, f"{snap[:2]}:{snap[2:4]}:{snap[4:]}", p1, P2, P3, odds)
+            races.append(pr)
+            odds_rows.extend(od)
+        pd.DataFrame(races).to_parquet(out / f"{day}_races.parquet", index=False)
+        pd.DataFrame(odds_rows).to_parquet(out / f"{day}_odds.parquet", index=False)
+        print(day, "レース", len(races), "モデル", tday, flush=True)
 
 
 # ---------- 答え合わせ ----------
@@ -311,4 +405,5 @@ if __name__ == "__main__":
     day = sys.argv[2] if len(sys.argv) > 2 else today()
     {"train": lambda: train(day), "prepare": lambda: prepare(day),
      "run": lambda: run(day, *sys.argv[3:6]),
-     "settle": lambda: settle(day)}[cmd]()
+     "settle": lambda: settle(day),
+     "replay": lambda: replay(sys.argv[2], sys.argv[3], sys.argv[4])}[cmd]()
