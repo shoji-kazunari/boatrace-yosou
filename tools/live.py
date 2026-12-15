@@ -44,7 +44,8 @@ FULL = "features_live.parquet"             # prepare が作る全期間の特徴
 JST = datetime.timezone(datetime.timedelta(hours=9))
 FEATS = [f for f in M.BASE + M.STYLE + M.FORM + M.EX if f != "wind_dir_c"]
 PAGES = ("beforeinfo", "oddstf", "odds2tf", "odds3t")
-LEAD_MIN = 5          # 締切の何分前に取るか
+LEAD_MIN = 2          # 締切の何分前に取るか（2026-12-16 から。それまでは5分前。5分前→確定で当たり舟券のオッズが平均7〜9%下がるため近づけた）
+LAST_SEC = 30         # 締切の何秒前まで取りにいくか
 BLEND = (0.60, 0.49)  # モデル^a × 市場^b。市場＝3連単から作った1着確率。締切前ページの前半（11/24〜12/4）で当てはめた値
                       # （それまでは確定オッズで当てはめた 0.68, 0.38 を単勝の締切前オッズに使っていた）
 LAM3 = 0.45
@@ -189,13 +190,13 @@ def run(day, start="00:00", end="24:00", part="all"):
     while todo:
         now = datetime.datetime.now(JST)
         due = [rid for rid, (v, r, t) in todo.items()
-               if rid not in done and t - lead <= now < t - datetime.timedelta(minutes=1)]
+               if rid not in done and t - lead <= now < t - datetime.timedelta(seconds=LAST_SEC)]
         for rid in due:
             done.add(rid)
             pool.submit(record, day, rid, *todo[rid], feats, cfg, m1, m2, m3, out)
-        if all(t - datetime.timedelta(minutes=1) <= now for _, _, t in todo.values()):
+        if all(t - datetime.timedelta(seconds=LAST_SEC) <= now for _, _, t in todo.values()):
             break
-        time.sleep(15)
+        time.sleep(5)
     pool.shutdown(wait=True)
     save_full(day, part)
     n = len(pd.read_csv(out).race_id.unique()) if out.exists() else 0
