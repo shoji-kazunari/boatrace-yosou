@@ -1,9 +1,11 @@
 # live.yml が成果物（90日で消える）として残した「締切前に取得したページ」を、
 # live-pages ブランチにまとめて保存する。あとから全舟券を計算し直す（tools/live.py replay）ために使う。
-# 手動で起動する。取り込み済みの成果物は飛ばす。
+# 週1回（と手動）。取り込み済みの成果物は飛ばす。
 name: pages-archive
 
 on:
+  schedule:
+    - cron: "23 3 * * 1"
   workflow_dispatch:
 
 permissions:
